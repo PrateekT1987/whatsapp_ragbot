@@ -21,7 +21,7 @@ from config import config
 from embeddings import get_embeddings
 from vectorstore import QdrantVectorStoreManager
 from cache import query_cache
-from structured_extractor import MEMBER_COLUMNS, get_table_extractor
+from structured_extractor import MEMBER_COLUMNS, TableExtractor, get_table_extractor
 from metrics import (
     LLM_ERRORS,
     LLM_RETRIES,
@@ -278,25 +278,15 @@ _PDF_INTENT = re.compile(
     re.IGNORECASE,
 )
 
-# Words that mean "the whole directory" rather than one person. Only these
-# export every row, so an unrelated "details in a PDF" cannot dump the table.
+# Nouns that mean "the whole member directory". A bare "list" or "all" is not
+# enough, so "list the main topics as a table" still goes to the model.
 _ALL_MEMBERS_WORDS = {
-    "all",
-    "every",
-    "everything",
-    "entire",
-    "full",
-    "complete",
-    "whole",
-    "export",
-    "list",
-    "directory",
     "member",
     "members",
     "contact",
     "contacts",
-    "record",
-    "records",
+    "directory",
+    "everything",
 }
 
 # A person named in a report request: "details of Asha", "Asha's record".
@@ -366,6 +356,10 @@ def _clean_name(candidate: Optional[str]) -> Optional[str]:
 def wants_pdf_table(question: str) -> bool:
     """True when the question asks for a PDF or a table."""
     return bool(_PDF_INTENT.search(question or ""))
+
+
+# Count-style questions get a District / Members summary instead of every row.
+_COUNT_INTENT = re.compile(r"\b(?:how many|count|number of|totals?)\b", re.IGNORECASE)
 
 
 def _strip_report_phrases(question: str) -> str:
@@ -867,6 +861,8 @@ class RAGSystem:
 
         try:
             extractor = get_table_extractor()
+            if _COUNT_INTENT.search(cleaned):
+                return self._count_report(extractor, district)
             if mobile:
                 rows = extractor.fetch_members(mobile=mobile, limit=1)
                 title = f"Member details — {mobile}"
@@ -895,6 +891,39 @@ class RAGSystem:
             rows=rows,
             subtitle=subtitle,
         )
+
+    def _count_report(
+        self, extractor: TableExtractor, district: Optional[str]
+    ) -> Optional[TableReport]:
+        """A District / Members summary table for count-style questions."""
+        stats = extractor.get_stats()
+        counts: Dict[str, int] = stats.get("districts") or {}
+        if not counts:
+            return None
+
+        columns = [("district", "District"), ("members", "Members")]
+        if district:
+            matches = [
+                (name, count)
+                for name, count in counts.items()
+                if district.lower() in name.lower()
+            ]
+            if not matches:
+                return None
+            rows = [{"district": name, "members": count} for name, count in matches]
+            title = f"Members — {district} district"
+            subtitle = f"{sum(c for _, c in matches)} member(s)"
+        else:
+            rows = [
+                {"district": name, "members": count}
+                for name, count in sorted(counts.items())
+            ]
+            rows.append({"district": "Total", "members": stats.get("total_rows", 0)})
+            title = "Members by district"
+            subtitle = (
+                f"{stats.get('total_rows', 0)} member(s) in {len(counts)} district(s)"
+            )
+        return TableReport(title=title, columns=columns, rows=rows, subtitle=subtitle)
 
     def _try_structured_query(self, question: str) -> Optional[str]:
         """Try to answer using structured SQLite data."""

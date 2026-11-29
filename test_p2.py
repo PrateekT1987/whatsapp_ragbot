@@ -431,6 +431,31 @@ class StructuredReportTests(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertEqual(len(report.rows), 2)
 
+    def test_count_report_summarises_districts(self):
+        from rag import rag_system
+
+        report = rag_system.structured_report(
+            "how many members per district in a table"
+        )
+        self.assertIsNotNone(report)
+        self.assertEqual([key for key, _ in report.columns], ["district", "members"])
+        self.assertEqual(report.rows[0], {"district": "Bidar", "members": 1})
+        self.assertEqual(report.rows[-1], {"district": "Total", "members": 2})
+
+    def test_count_report_for_one_district(self):
+        from rag import rag_system
+
+        report = rag_system.structured_report("how many members in Bidar as a table")
+        self.assertIsNotNone(report)
+        self.assertEqual(report.rows, [{"district": "Bidar", "members": 1}])
+
+    def test_generic_list_request_is_not_the_directory(self):
+        from rag import rag_system
+
+        self.assertIsNone(
+            rag_system.structured_report("list the main topics covered as a table")
+        )
+
     def test_report_skips_unrelated_question(self):
         from rag import rag_system
 
