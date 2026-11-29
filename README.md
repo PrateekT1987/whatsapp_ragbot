@@ -583,6 +583,59 @@ rm -rf cache/personal   # or cache/work
 docker compose restart bot-personal
 ```
 
+## Remote access from your phone (Tailscale)
+
+Every service is bound to `127.0.0.1`, so nothing is reachable from another
+device. [Tailscale](https://tailscale.com) puts the host and your phone on a
+private WireGuard network (a *tailnet*) without opening a single router port —
+the safe way to check the bots or the dashboards from mobile data.
+
+### On the host (once)
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up                  # add --ssh for a terminal from the phone
+tailscale ip -4                    # 100.x.y.z — the address your phone uses
+```
+
+### Share the local ports
+
+`tailscale serve` proxies a loopback port to the tailnet. `--bg` keeps it
+running across reboots.
+
+```bash
+sudo tailscale serve --bg --http=3001 localhost:3001   # WAHA personal dashboard
+sudo tailscale serve --bg --http=3002 localhost:3002   # WAHA work dashboard
+sudo tailscale serve --bg --http=8001 localhost:8001   # personal bot (/ready, /metrics)
+sudo tailscale serve --bg --http=8002 localhost:8002   # work bot
+sudo tailscale serve --bg --http=6333 localhost:6333   # Qdrant dashboard (API key required)
+tailscale serve status
+```
+
+If a dashboard misbehaves through the proxy, use a raw TCP forwarder instead:
+`sudo tailscale serve --bg --tcp=3001 tcp://localhost:3001`.
+
+### On the phone
+
+1. Install the Tailscale app (Android/iOS) and sign in with the same account.
+2. Open the MagicDNS name shown by `tailscale status`, e.g.
+   `http://prateek-ubuntu:3001/dashboard`, or `http://100.x.y.z:3001/dashboard`.
+3. Log in with the WAHA dashboard credentials from `.env`.
+
+Nothing changes for WhatsApp: you keep asking questions in the phone's
+"Message Yourself" chat, and the bot keeps talking to WAHA inside Compose.
+
+### Notes
+
+- `tailscale serve --bg` resumes automatically after a reboot;
+  `tailscale serve reset` removes every mapping.
+- Do **not** use `tailscale funnel` for these ports: Funnel publishes them to
+  the whole internet.
+- The dashboards keep their own passwords and Qdrant keeps `QDRANT_API_KEY`;
+  the tailnet replaces only "open a port on the router".
+- `tailscale up --ssh` gives you a shell from the phone without installing
+  `openssh-server`; the default tailnet policy allows your own devices.
+
 ## Security
 
 - `.env`, `.env.personal`, `.env.work`, `waha_sessions/`, `qdrant_data/` and
@@ -590,8 +643,9 @@ docker compose restart bot-personal
   them, so secrets and PDFs are never copied into an image.
 - Every published port binds to `127.0.0.1` on the **host**. Inside the Docker
   network the containers bind to `0.0.0.0`; the loopback publish keeps the
-  services off the external interface. Use SSH port forwarding for remote
-  access; do not change these to `0.0.0.0` unless you add a firewall.
+  services off the external interface. Reach them with Tailscale (see above) or
+  SSH port forwarding; do not change these to `0.0.0.0` unless you add a
+  firewall.
 - Qdrant requires `QDRANT_API_KEY` (set in `.env`, injected into Qdrant and both
   bots). Use the same key in the dashboard URL.
 - WAHA webhooks are HMAC-signed: `WAHA_HMAC_KEY_PERSONAL`/`_WORK` in `.env` must
