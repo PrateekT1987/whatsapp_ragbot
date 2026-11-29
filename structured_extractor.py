@@ -15,6 +15,16 @@ from config import config
 
 logger = logging.getLogger(__name__)
 
+# Columns exposed in PDF reports: (database column, display label).
+MEMBER_COLUMNS: List[Tuple[str, str]] = [
+    ("s_no", "S.No"),
+    ("name", "Name"),
+    ("mobile", "Mobile"),
+    ("address", "Address"),
+    ("district", "District"),
+    ("pin", "PIN"),
+]
+
 
 class TableExtractor:
     """Extract structured tables from PDFs and store in SQLite."""
@@ -247,6 +257,34 @@ class TableExtractor:
             return conn.execute(
                 "SELECT COUNT(*) FROM members WHERE district LIKE ?", (f"%{district}%",)
             ).fetchone()[0]
+
+    def fetch_members(
+        self,
+        district: Optional[str] = None,
+        name: Optional[str] = None,
+        mobile: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return member rows for reports (all matching rows, not a page)."""
+        sql = "SELECT s_no, name, mobile, address, district, pin FROM members"
+        clauses: List[str] = []
+        params: List[Any] = []
+        if district:
+            clauses.append("district LIKE ?")
+            params.append(f"%{district}%")
+        if name:
+            clauses.append("name LIKE ?")
+            params.append(f"%{name}%")
+        if mobile:
+            clauses.append("mobile = ?")
+            params.append(re.sub(r"\D", "", mobile))
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY name"
+        if limit:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return self.query(sql, tuple(params))
 
     def search_by_name(self, name: str) -> List[Dict[str, Any]]:
         """Search members by name (partial match)."""

@@ -3,8 +3,10 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -12,7 +14,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from config import config
-from rag import rag_system
+from pdf_report import build_table_pdf, parse_markdown_table
+from rag import rag_system, wants_pdf_table
 from waha import extract_message_id, waha
 from watcher import document_watcher
 from cache import query_cache
@@ -52,6 +55,7 @@ HELP_TEXT = (
     "• /ping – check that the bot is alive\n"
     "• /cache – show cache statistics\n"
     "• /cache clear – clear the query cache\n"
+    "• /pdf <query> – send the result as a PDF table\n"
     "• /forget – clear your conversation history\n"
     "• /good /bad – rate the last answer (improves future results)\n"
 )
@@ -314,6 +318,68 @@ async def process_message(payload: dict) -> None:
             request_id_var.reset(token)
 
 
+def _pdf_filename(title: str) -> str:
+    """A safe, readable file name for a generated report."""
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "report"
+    return f"{slug}-{datetime.now():%Y%m%d-%H%M%S}.pdf"
+
+
+async def _send_report(chat_id: str, report) -> bool:
+    """Render a structured report and send it as a PDF document."""
+    pdf = build_table_pdf(
+        report.title, report.columns, report.rows, subtitle=report.subtitle
+    )
+    if not await waha.send_document(chat_id, _pdf_filename(report.title), pdf):
+        return False
+    await waha.send_text(chat_id, f"📄 {report.title} — {len(report.rows)} row(s)")
+    return True
+
+
+async def _handle_pdf_request(chat_id: str, question: str) -> bool:
+    """Answer a PDF/table request. Returns True when the reply was sent."""
+    try:
+        report = await asyncio.to_thread(
+            rag_system.structured_report, question, config.PDF_MAX_ROWS
+        )
+        if report is not None:
+            if await _send_report(chat_id, report):
+                return True
+            await waha.send_text(
+                chat_id, "❌ Could not send the PDF. Please try again."
+            )
+            return True
+    except Exception:  # noqa: BLE001
+        logger.exception("Structured PDF report failed")
+
+    # Not a directory question: let the model answer, then render any table it
+    # produced. If there is no table, fall back to the text answer.
+    await waha.start_typing(chat_id)
+    try:
+        answer = await asyncio.to_thread(rag_system.query, question, chat_id)
+    finally:
+        await waha.stop_typing(chat_id)
+
+    parsed = parse_markdown_table(answer)
+    if parsed:
+        headers, rows = parsed
+        dict_rows = [dict(zip(headers, row)) for row in rows]
+        try:
+            pdf = build_table_pdf(
+                question[:80] or "Table",
+                [(header, header) for header in headers],
+                dict_rows,
+                subtitle=f"{len(dict_rows)} row(s)",
+            )
+            if await waha.send_document(chat_id, _pdf_filename("table"), pdf):
+                await waha.send_text(chat_id, f"📄 {len(dict_rows)} row(s)")
+                return True
+        except Exception:  # noqa: BLE001
+            logger.exception("Markdown table PDF failed")
+
+    await waha.send_long_text(chat_id, answer)
+    return True
+
+
 async def _process_message(payload: dict) -> None:
     """Decide whether an incoming WAHA message is a question for the bot."""
     message_id = extract_message_id(payload)
@@ -377,6 +443,23 @@ async def _process_message(payload: dict) -> None:
         )
     else:
         logger.info("Question from %s (%d chars)", payload.get("from"), len(body))
+
+    # PDF / table requests -------------------------------------------------
+    forced_pdf = False
+    lowered = body.lower()
+    if lowered in ("/pdf", "/table"):
+        body = "all members"
+        forced_pdf = True
+    else:
+        for prefix in ("/pdf ", "/table "):
+            if lowered.startswith(prefix):
+                body = body[len(prefix) :].strip()
+                forced_pdf = True
+                break
+
+    if body and config.PDF_REPORTS_ENABLED and (forced_pdf or wants_pdf_table(body)):
+        if await _handle_pdf_request(chat_id, body):
+            return
 
     try:
         reply = await _handle_command(body, chat_id)

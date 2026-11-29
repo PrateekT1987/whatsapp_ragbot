@@ -30,6 +30,7 @@ namespace, so the two never mix context.
 - 🗄️ **Qdrant vector store** – persistent, fast, one collection per bot
 - 🔎 **Hybrid retrieval** – keyword matching for names/numbers plus vector similarity
 - 🎤 **Voice notes** – WhatsApp voice messages are transcribed locally (Whisper) and answered like text
+- 📊 **PDF table reports** – ask for details "in a PDF" (or use `/pdf`) and get a formatted table document
 - ⚡ **Two-level query cache** – in-memory LRU + on-disk TTL cache
 - 📚 **Citations** – answers end with `Source: file, page N`
 - 🧹 **WhatsApp-safe formatting** – Markdown is converted before sending
@@ -131,6 +132,7 @@ personal number stays with the personal bot and only searches
 | `/reload` | rebuild the index now (also clears the query cache) |
 | `/cache` | show cache statistics |
 | `/cache clear` | clear the query cache |
+| `/pdf <query>` | send the result as a PDF table (`/table` is an alias) |
 | `/ping` | liveness check |
 
 The bot also re-indexes automatically when a PDF is added, changed or removed
@@ -195,6 +197,26 @@ WhatsApp voice messages (`ptt`/`audio`) are handled before the text path:
 The default `tiny` model is downloaded at image build time, so the first voice
 note needs no network access. Setting a bigger model (`base`, `small`,
 `medium`, `large`) downloads it on first use.
+
+### PDF table reports
+
+When a message asks for details "in a PDF", "as a table", "tabular", "csv" or
+"excel", the bot answers with a document instead of a chat message. `/pdf` and
+`/table` force the same path (`/pdf` with no query exports the whole directory).
+
+1. `main.py` detects the request and calls `rag.structured_report()`, which
+   resolves the question against the SQLite directory: a district
+   ("Bidar members in a PDF"), a mobile number, a name, or the whole list.
+2. `pdf_report.py` renders the rows with [ReportLab](https://www.reportlab.com/)
+   – A4 portrait, landscape when there are more than five columns, a repeated
+   header row on every page, zebra striping and page numbers.
+3. `waha.send_document()` posts the bytes to WAHA's `/api/sendFile` as
+   `application/pdf`, followed by a one-line caption with the row count.
+
+If the question is not about the directory, the model answers normally and any
+Markdown table in its answer is rendered to PDF; when there is no table, the
+plain text answer is sent. `PDF_REPORTS_ENABLED=false` turns the feature off and
+`PDF_MAX_ROWS` caps one report (default 2000 rows).
 
 ### Why local embeddings?
 
@@ -329,6 +351,8 @@ These are consumed by `docker-compose.yml`, not by the bot:
 | `WHISPER_ENABLED` | `true` | transcribe WhatsApp voice notes locally |
 | `WHISPER_MODEL` | `tiny` | faster-whisper size: `tiny` (prefetched), `base`, `small`, `medium`, `large` |
 | `WHISPER_LANGUAGE` | – | force a language code, empty = auto-detect |
+| `PDF_REPORTS_ENABLED` | `true` | answer PDF/table requests with a generated PDF document |
+| `PDF_MAX_ROWS` | `2000` | maximum rows in one generated report |
 | `STARTUP_RETRY_SECONDS` | `2` | first Qdrant-connect retry delay (doubles to 60s) |
 | `UVICORN_RELOAD` | `false` | dev-only auto-restart on `.py` edits |
 | `SYSTEM_PROMPT` | see `.env.example` | assistant behaviour |
@@ -404,6 +428,8 @@ whatsapp_bot/
 ├── formatting.py      # Markdown → WhatsApp markup conversion
 ├── embeddings.py      # local ONNX or OpenAI embeddings
 ├── voice.py           # voice-note download + local Whisper transcription
+├── pdf_report.py      # ReportLab table → PDF renderer (Markdown tables too)
+├── structured_extractor.py  # PDF tables → SQLite for exact queries/reports
 ├── watcher.py         # auto re-index on file changes
 ├── config.py          # environment configuration
 ├── run.py             # preflight checks + uvicorn

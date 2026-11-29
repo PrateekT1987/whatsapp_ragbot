@@ -13,6 +13,7 @@ of a "Message Yourself" bot:
 """
 
 import asyncio
+import base64
 import hashlib
 import logging
 import random
@@ -379,6 +380,39 @@ class WAHAClient:
         for chunk in _split_message(text, limit):
             if not await self.send_text(chat_id, chunk):
                 break
+
+    async def send_document(
+        self,
+        chat_id: str,
+        filename: str,
+        data: bytes,
+        mimetype: str = "application/pdf",
+        caption: Optional[str] = None,
+    ) -> bool:
+        """Send a file (e.g. a generated PDF) through WAHA's sendFile API."""
+        if not data:
+            return False
+
+        payload: Dict[str, Any] = {
+            "session": self.session,
+            "chatId": chat_id,
+            "file": {
+                "mimetype": mimetype,
+                "filename": filename,
+                "data": base64.b64encode(data).decode("ascii"),
+            },
+        }
+        if caption:
+            payload["caption"] = to_whatsapp(caption)
+
+        result = await self._post("/api/sendFile", payload, retries=1)
+        if result is None:
+            WAHA_SENDS.labels(result="error").inc()
+            return False
+
+        WAHA_SENDS.labels(result="sent").inc()
+        logger.info("Sent document %s to %s (%d bytes)", filename, chat_id, len(data))
+        return True
 
     async def start_typing(self, chat_id: str) -> None:
         await self._post(

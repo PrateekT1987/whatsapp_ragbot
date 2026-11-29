@@ -124,6 +124,12 @@ class Config:
     WHISPER_MODEL: str = os.getenv("WHISPER_MODEL", "tiny")
     WHISPER_LANGUAGE: str = os.getenv("WHISPER_LANGUAGE", "")  # empty = auto-detect
 
+    # -------------------------------------------------- PDF Reports
+    # Answer "in a PDF"/"in a table" requests with a generated PDF document.
+    PDF_REPORTS_ENABLED: bool = _env_bool("PDF_REPORTS_ENABLED", "true")
+    # Safety cap for one report (rows), so a huge table cannot stall the bot.
+    PDF_MAX_ROWS: int = int(os.getenv("PDF_MAX_ROWS", "2000"))
+
     # ----------------------------------------------------------------- RAG
     DOCUMENTS_PATH: Path = Path(os.getenv("DOCUMENTS_PATH", "./documents"))
     CHUNK_SIZE: int = int(os.getenv("CHUNK_SIZE", "1000"))

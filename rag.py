@@ -6,6 +6,7 @@ import random
 import re
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -20,7 +21,7 @@ from config import config
 from embeddings import get_embeddings
 from vectorstore import QdrantVectorStoreManager
 from cache import query_cache
-from structured_extractor import get_table_extractor
+from structured_extractor import MEMBER_COLUMNS, get_table_extractor
 from metrics import (
     LLM_ERRORS,
     LLM_RETRIES,
@@ -264,6 +265,123 @@ def _extract_mobile(question: str) -> Optional[str]:
     if match:
         return match.group(1)
     return None
+
+
+# Phrases that ask for a document/table instead of a chat answer. The optional
+# preposition/article is part of the match so stripping leaves no dangling
+# "in a" behind.
+_PDF_INTENT = re.compile(
+    r"\b(?:in|as|into|to|like|via)?\s*(?:a|an|the)?\s*"
+    r"(?:pdf|tabular|spreadsheet|excel|csv)\b"
+    r"|\b(?:in|as|into)\s+(?:a\s+)?table\b"
+    r"|\btable\s+(?:format|form)\b",
+    re.IGNORECASE,
+)
+
+# Words that mean "the whole directory" rather than one person. Only these
+# export every row, so an unrelated "details in a PDF" cannot dump the table.
+_ALL_MEMBERS_WORDS = {
+    "all",
+    "every",
+    "everything",
+    "entire",
+    "full",
+    "complete",
+    "whole",
+    "export",
+    "list",
+    "directory",
+    "member",
+    "members",
+    "contact",
+    "contacts",
+    "record",
+    "records",
+}
+
+# A person named in a report request: "details of Asha", "Asha's record".
+_REPORT_NAME_PATTERNS = (
+    r"(?:details?|records?|info|information)\s+(?:of|for|about)\s+([a-z]+(?:\s+[a-z]+){0,2})",
+    r"([a-z]+(?:\s+[a-z]+){0,2})(?:'s)?\s+(?:details?|records?|info|information)\b",
+)
+
+_NAME_STOPWORDS = {
+    "all",
+    "the",
+    "a",
+    "an",
+    "my",
+    "our",
+    "every",
+    "each",
+    "member",
+    "members",
+    "directory",
+    "list",
+    "contact",
+    "contacts",
+    "record",
+    "records",
+    "detail",
+    "details",
+    "info",
+    "information",
+    "data",
+    "pdf",
+    "table",
+    "report",
+    "sheet",
+    "this",
+    "that",
+    "these",
+    "those",
+}
+
+
+def _extract_report_name(question: str) -> Optional[str]:
+    """Find a person's name in 'details of <name>' style report requests."""
+    for pattern in _REPORT_NAME_PATTERNS:
+        match = re.search(pattern, question, re.IGNORECASE)
+        if not match:
+            continue
+        candidate = match.group(1).strip()
+        words = set(re.findall(r"[a-z]+", candidate.lower()))
+        if not words or words & _NAME_STOPWORDS:
+            continue
+        return candidate
+    return None
+
+
+def _clean_name(candidate: Optional[str]) -> Optional[str]:
+    """Reject name matches that are really filler words ('send the')."""
+    if not candidate:
+        return None
+    if not candidate[:1].isupper():
+        return None
+    if set(re.findall(r"[a-z]+", candidate.lower())) & _NAME_STOPWORDS:
+        return None
+    return candidate
+
+
+def wants_pdf_table(question: str) -> bool:
+    """True when the question asks for a PDF or a table."""
+    return bool(_PDF_INTENT.search(question or ""))
+
+
+def _strip_report_phrases(question: str) -> str:
+    """Remove 'in a PDF' / 'as a table' so name/district extraction is clean."""
+    cleaned = _PDF_INTENT.sub(" ", question)
+    return re.sub(r"\s+", " ", cleaned).strip() or question
+
+
+@dataclass
+class TableReport:
+    """A ready-to-render PDF table."""
+
+    title: str
+    columns: List[Tuple[str, str]]
+    rows: List[Dict[str, Any]]
+    subtitle: str = ""
 
 
 class ConversationMemory:
@@ -728,6 +846,56 @@ class RAGSystem:
             response += _format_sources(docs)
         return response
 
+    def structured_report(
+        self, question: str, max_rows: int = 2000
+    ) -> Optional[TableReport]:
+        """Build a PDF-ready table for a directory question, if one applies.
+
+        Returns ``None`` when the question is not about the structured
+        directory, so the caller can fall back to a normal RAG answer.
+        """
+        if not config.ENABLE_TABLE_EXTRACTION:
+            return None
+
+        cleaned = _strip_report_phrases(question)
+        district = _extract_district(cleaned)
+        mobile = _extract_mobile(cleaned)
+        name = _clean_name(_extract_name(cleaned)) or _extract_report_name(cleaned)
+        words = set(re.findall(r"[a-z]+", cleaned.lower()))
+        if not (district or mobile or name or words & _ALL_MEMBERS_WORDS):
+            return None
+
+        try:
+            extractor = get_table_extractor()
+            if mobile:
+                rows = extractor.fetch_members(mobile=mobile, limit=1)
+                title = f"Member details — {mobile}"
+            elif district:
+                rows = extractor.fetch_members(district=district, limit=max_rows)
+                title = f"Members — {district} district"
+            elif name:
+                rows = extractor.fetch_members(name=name, limit=max_rows)
+                title = f'Members matching "{name}"'
+            else:
+                rows = extractor.fetch_members(limit=max_rows)
+                title = "Member directory"
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("PDF report query failed: %s", exc)
+            return None
+
+        if not rows:
+            return None
+
+        subtitle = f"{len(rows)} record(s)"
+        if len(rows) >= max_rows:
+            subtitle += f" (limited to the first {max_rows})"
+        return TableReport(
+            title=title,
+            columns=list(MEMBER_COLUMNS),
+            rows=rows,
+            subtitle=subtitle,
+        )
+
     def _try_structured_query(self, question: str) -> Optional[str]:
         """Try to answer using structured SQLite data."""
         try:
@@ -745,7 +913,7 @@ class RAGSystem:
                 return f"Total members in directory: **{stats['total_rows']}**.\n\n📊 Source: Structured data (SQLite)"
 
             # Search by name
-            name = _extract_name(question)
+            name = _clean_name(_extract_name(question))
             if name:
                 rows = extractor.search_by_name(name)
                 if rows:
